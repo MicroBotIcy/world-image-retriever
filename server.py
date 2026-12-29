@@ -536,7 +536,7 @@ def location_photos(args):
             out, meta = process_bytes(data, label)
             path = destination / ("%02d-masked.jpg" % index)
             atomic(path, out)
-            photos.append({"path": str(path), "url": url, "boxes": len(meta.get("boxes") or []),
+            photos.append({"path": str(path), "boxes": len(meta.get("boxes") or []),
                            "marks_found": meta.get("marks_found", False)})
         except Exception:
             continue
