@@ -22,10 +22,21 @@ STORE = Path(os.environ.get("IMAGE_MASK_STORE", str(ROOT / "data" / "tile_store.
 CATALOG = Path(os.environ.get("IMAGE_MASK_CATALOG", str(ROOT / "data" / ".map_catalog.sqlite"))).resolve()
 WORKER = Path(os.environ.get("IMAGE_MASK_WORKER", str(ROOT / "worker.py"))).resolve()
 PROTOCOL = "2025-06-18"
-NAME = "image_mask"
+NAME = "world-image-retriever"
 LABEL = "UNRENDERED"
 MAX_BYTES = 40 * 1024 * 1024
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
+
+PROVIDER_TO_DB = {
+    "primary": "google",
+    "secondary": "apple",
+    "google": "google",
+    "apple": "apple",
+}
+DB_TO_PROVIDER = {
+    "google": "primary",
+    "apple": "secondary",
+}
 
 LABEL_PROP = {"type": "string", "default": LABEL}
 INLINE_PROP = {"type": "boolean", "default": True}
@@ -33,7 +44,7 @@ INLINE_PROP = {"type": "boolean", "default": True}
 TOOLS = [
     {
         "name": "render_image",
-        "description": "Mask marks in a local image or base64 image. Saves a separate cleaned copy and returns boxes plus an image.",
+        "description": "Process a local or base64 image, save a separate rendered copy under output/, and return metadata plus an image.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -48,15 +59,15 @@ TOOLS = [
     },
     {
         "name": "render_tile",
-        "description": "Mask marks on one map tile. source=stored reads a stored tile; source=fetch downloads a fresh tile.",
+        "description": "Retrieve and render one map tile. Defaults to the local tile store if present (source=auto), otherwise downloads from the primary provider.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "z": {"type": "integer", "minimum": 0},
                 "x": {"type": "integer", "minimum": 0},
                 "y": {"type": "integer", "minimum": 0},
-                "provider": {"type": "string", "default": "google"},
-                "source": {"type": "string", "enum": ["stored", "fetch"], "default": "stored"},
+                "provider": {"type": "string", "enum": ["primary", "secondary"], "default": "primary"},
+                "source": {"type": "string", "enum": ["auto", "stored", "fetch"], "default": "auto"},
                 "label": LABEL_PROP,
                 "inline": INLINE_PROP,
             },
@@ -65,7 +76,7 @@ TOOLS = [
     },
     {
         "name": "render_collection",
-        "description": "Process a stored tile collection into a separate output directory (z/x/y.jpg + metadata.json).",
+        "description": "Render a stored tile collection by catalog id into a separate output directory (z/x/y.jpg + metadata.json).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -80,7 +91,7 @@ TOOLS = [
     },
     {
         "name": "render_panorama",
-        "description": "Fetch and stitch a panorama by pano_id, mask detected marks, and save a separate image.",
+        "description": "Download, stitch, and render a street panorama by pano_id into a separate image under output/views/.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -123,29 +134,50 @@ def atomic(path, data):
     os.replace(tmp, path)
 
 
-def read_tile(provider, z, x, y):
+def resolve_provider(raw):
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    db = PROVIDER_TO_DB.get(text)
+    if not db:
+        raise ValueError("Unknown provider: %s" % raw)
+    return DB_TO_PROVIDER[db], db
+
+
+def try_read_tile(db_provider, z, x, y):
     if not STORE.is_file():
-        raise ValueError("Tile store not found: %s" % STORE)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+        return None
     conn = sqlite3.connect("file:%s?mode=ro" % STORE, uri=True, timeout=30)
     try:
         conn.execute("PRAGMA query_only=ON")
         row = conn.execute(
             "SELECT data FROM tiles WHERE provider=? AND z=? AND x=? AND y=?",
-            (provider, z, x, y),
+            (db_provider, z, x, y),
         ).fetchone()
     finally:
         conn.close()
-    if not row:
+    return bytes(row[0]) if row else None
+
+
+def read_tile(provider, z, x, y):
+    _, db = resolve_provider(provider) or ("primary", "google")
+    if not STORE.is_file():
+        raise ValueError("Tile store not found: %s" % STORE)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    data = try_read_tile(db, z, x, y)
+    if data is None:
         raise ValueError("No stored tile at z=%d x=%d y=%d" % (z, x, y))
-    return bytes(row[0])
+    return data
 
 
 def fetch_tile(provider, z, x, y):
-    if provider == "google":
+    _, db = resolve_provider(provider) or ("primary", "google")
+    if db == "google":
         url = "https://mt0.google.com/vt?lyrs=s&x=%d&s=&y=%d&z=%d&scale=2" % (x, y, z)
     else:
-        raise ValueError("Unknown provider: %s" % provider)
+        raise ValueError("Live fetch is only supported for primary provider")
     req = Request(url, headers={"User-Agent": UA, "Referer": "https://www.google.com/maps/"})
     with urlopen(req, timeout=30) as response:
         data = response.read(MAX_BYTES + 1)
@@ -191,14 +223,46 @@ def save_image(args):
 
 def save_tile(args):
     z, x, y = int(args["z"]), int(args["x"]), int(args["y"])
-    provider = (args.get("provider") or "google").lower()
-    source = args.get("source", "stored")
-    data = read_tile(provider, z, x, y) if source == "stored" else fetch_tile(provider, z, x, y)
+    explicit = resolve_provider(args.get("provider"))
+    requested_source = (args.get("source") or "auto").strip().lower()
+    if requested_source not in ("auto", "stored", "fetch"):
+        raise ValueError("Unknown source: %s" % requested_source)
+    candidates = [explicit] if explicit else [("primary", "google"), ("secondary", "apple")]
+    data = None
+    used_provider = None
+    used_source = None
+
+    if requested_source == "stored":
+        if not STORE.is_file():
+            raise ValueError("Tile store not found: %s" % STORE)
+        for pub, db in candidates:
+            found = try_read_tile(db, z, x, y)
+            if found is not None:
+                data, used_provider, used_source = found, pub, "stored"
+                break
+        if data is None:
+            raise ValueError("No stored tile at z=%d x=%d y=%d" % (z, x, y))
+    elif requested_source == "fetch":
+        used_provider, db = explicit or ("primary", "google")
+        data = fetch_tile(db, z, x, y)
+        used_source = "fetch"
+    else:
+        for pub, db in candidates:
+            found = try_read_tile(db, z, x, y)
+            if found is not None:
+                data, used_provider, used_source = found, pub, "stored"
+                break
+        if data is None:
+            if explicit and explicit[0] == "secondary":
+                raise ValueError("No stored secondary tile at z=%d x=%d y=%d" % (z, x, y))
+            data = fetch_tile("google", z, x, y)
+            used_provider, used_source = "primary", "fetch"
+
     label = args.get("label", LABEL)
     out, meta = process_bytes(data, label)
-    dest = OUTPUT / "tiles" / provider / str(z) / str(x) / ("%d-masked.jpg" % y)
+    dest = OUTPUT / "tiles" / used_provider / str(z) / str(x) / ("%d-masked.jpg" % y)
     atomic(dest, out)
-    meta.update({"provider": provider, "source": source, "z": z, "x": x, "y": y, "output": str(dest)})
+    meta.update({"provider": used_provider, "source": used_source, "z": z, "x": x, "y": y, "output": str(dest)})
     images = [(out, "image/jpeg")] if args.get("inline", True) else None
     return result(meta, images=images)
 
@@ -217,7 +281,7 @@ def save_collection(args):
     destination = Path(args["destination"]).resolve() if args.get("destination") else OUTPUT / "collections" / dataset_id
     destination.mkdir(parents=True, exist_ok=True)
     z = int(row["zoom"])
-    provider = row["provider"]
+    db_provider = row["provider"]
     n = 2 ** z
 
     def tile_x(lon):
@@ -234,7 +298,7 @@ def save_collection(args):
         rows = store.execute(
             "SELECT x, y, data FROM tiles WHERE provider=? AND z=? "
             "AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?",
-            (provider, z, min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)),
+            (db_provider, z, min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)),
         ).fetchall()
     finally:
         store.close()
@@ -254,7 +318,7 @@ def save_collection(args):
         processed = list(pool.map(one, rows))
     meta_path = destination / "metadata.json"
     meta_path.write_text(json.dumps({
-        "id": dataset_id, "provider": provider, "zoom": z,
+        "id": dataset_id, "provider": DB_TO_PROVIDER.get(db_provider, db_provider), "zoom": z,
         "tile_layout": "{z}/{x}/{y}.jpg", "processed": len(processed),
     }, indent=2))
     return result({"id": dataset_id, "destination": str(destination), "processed": len(processed), "samples": processed[:10]})

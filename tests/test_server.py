@@ -3,23 +3,55 @@
 
 import json
 import os
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "sample.jpg"
+sys.path.insert(0, str(ROOT))
+import server  # noqa: E402
+
+
+def _make_store(path: Path, data: bytes) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "CREATE TABLE tiles (provider TEXT, z INTEGER, x INTEGER, y INTEGER, data BLOB)"
+        )
+        conn.execute(
+            "INSERT INTO tiles (provider, z, x, y, data) VALUES (?, ?, ?, ?, ?)",
+            ("google", 15, 1, 2, data),
+        )
+        conn.execute(
+            "INSERT INTO tiles (provider, z, x, y, data) VALUES (?, ?, ?, ?, ?)",
+            ("apple", 14, 3, 4, data),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class ServerTests(unittest.TestCase):
-    def test_tools_and_image_masking(self):
+    def test_tools_image_and_stored_tile_resolution(self):
+        fixture_bytes = FIXTURE.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, IMAGE_MASK_OUTPUT=tmp)
+            tmp_path = Path(tmp)
+            store = tmp_path / "tile_store.sqlite"
+            _make_store(store, fixture_bytes)
+            env = dict(os.environ, IMAGE_MASK_OUTPUT=tmp, IMAGE_MASK_STORE=str(store))
             proc = subprocess.Popen(
-                ["/usr/bin/python3", str(ROOT / "server.py")],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, env=env, cwd=str(ROOT),
+                [sys.executable, str(ROOT / "server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=str(ROOT),
             )
 
             def rpc(message):
@@ -29,25 +61,149 @@ class ServerTests(unittest.TestCase):
 
             try:
                 init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual(init["result"]["serverInfo"]["name"], "image_mask")
+                self.assertEqual(init["result"]["serverInfo"]["name"], "world-image-retriever")
+
                 listed = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-                names = {t["name"] for t in listed["result"]["tools"]}
-                self.assertEqual(names, {"render_image", "render_tile", "render_collection", "render_panorama"})
-                out = Path(tmp) / "sample-out.jpg"
-                called = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                    "name": "render_image",
-                    "arguments": {"path": str(FIXTURE), "output_path": str(out), "inline": False},
-                }})
+                tools = {t["name"]: t for t in listed["result"]["tools"]}
+                self.assertEqual(
+                    set(tools.keys()),
+                    {"render_image", "render_tile", "render_collection", "render_panorama"},
+                )
+                tile_props = tools["render_tile"]["inputSchema"]["properties"]
+                self.assertEqual(tile_props["provider"]["enum"], ["primary", "secondary"])
+                self.assertEqual(tile_props["provider"]["default"], "primary")
+                self.assertEqual(tile_props["source"]["enum"], ["auto", "stored", "fetch"])
+                self.assertEqual(tile_props["source"]["default"], "auto")
+
+                out = tmp_path / "sample-out.jpg"
+                called = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_image",
+                            "arguments": {"path": str(FIXTURE), "output_path": str(out), "inline": False},
+                        },
+                    }
+                )
                 result = called["result"]
                 self.assertFalse(result["isError"], result)
                 payload = json.loads(result["content"][0]["text"])
                 self.assertTrue(payload["marks_found"])
                 self.assertGreater(len(payload["boxes"]), 0)
                 self.assertTrue(out.is_file())
-                self.assertNotEqual(out.read_bytes(), FIXTURE.read_bytes())
+                self.assertNotEqual(out.read_bytes(), fixture_bytes)
+
+                # Omitted provider & source hits stored primary tile.
+                primary = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_tile",
+                            "arguments": {"z": 15, "x": 1, "y": 2, "inline": False},
+                        },
+                    }
+                )["result"]
+                self.assertFalse(primary["isError"], primary)
+                primary_payload = json.loads(primary["content"][0]["text"])
+                self.assertEqual(primary_payload["provider"], "primary")
+                self.assertEqual(primary_payload["source"], "stored")
+                self.assertTrue(
+                    (tmp_path / "tiles" / "primary" / "15" / "1" / "2-masked.jpg").is_file()
+                )
+
+                # Omitted provider & source falls back to stored secondary tile.
+                secondary_auto = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_tile",
+                            "arguments": {"z": 14, "x": 3, "y": 4, "inline": False},
+                        },
+                    }
+                )["result"]
+                self.assertFalse(secondary_auto["isError"], secondary_auto)
+                sec_payload = json.loads(secondary_auto["content"][0]["text"])
+                self.assertEqual(sec_payload["provider"], "secondary")
+                self.assertEqual(sec_payload["source"], "stored")
+                self.assertTrue(
+                    (tmp_path / "tiles" / "secondary" / "14" / "3" / "4-masked.jpg").is_file()
+                )
+
+                # Explicit secondary reads stored secondary; missing secondary errors cleanly.
+                secondary_explicit = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_tile",
+                            "arguments": {"z": 14, "x": 3, "y": 4, "provider": "secondary", "inline": False},
+                        },
+                    }
+                )["result"]
+                self.assertFalse(secondary_explicit["isError"], secondary_explicit)
+
+                secondary_missing = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_tile",
+                            "arguments": {"z": 14, "x": 9, "y": 9, "provider": "secondary", "inline": False},
+                        },
+                    }
+                )["result"]
+                self.assertTrue(secondary_missing["isError"])
+
+                stored_missing = rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "render_tile",
+                            "arguments": {"z": 15, "x": 9, "y": 9, "source": "stored", "inline": False},
+                        },
+                    }
+                )["result"]
+                self.assertTrue(stored_missing["isError"])
             finally:
-                proc.stdin.close()
+                if proc.stdin:
+                    proc.stdin.close()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
                 proc.wait(timeout=10)
+
+    def test_auto_source_falls_back_to_fetch_when_missing(self):
+        fixture_bytes = FIXTURE.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "tile_store.sqlite"
+            _make_store(store, fixture_bytes)
+            with (
+                mock.patch.object(server, "STORE", store),
+                mock.patch.object(server, "OUTPUT", tmp_path),
+                mock.patch.object(server, "fetch_tile", return_value=fixture_bytes) as mocked_fetch,
+                mock.patch.object(server, "process_bytes", return_value=(fixture_bytes, {"boxes": []})),
+            ):
+                res = server.save_tile({"z": 18, "x": 100, "y": 200, "inline": False})
+                self.assertFalse(res["isError"])
+                payload = json.loads(res["content"][0]["text"])
+                self.assertEqual(payload["provider"], "primary")
+                self.assertEqual(payload["source"], "fetch")
+                mocked_fetch.assert_called_once_with("google", 18, 100, 200)
+                self.assertTrue(
+                    (tmp_path / "tiles" / "primary" / "18" / "100" / "200-masked.jpg").is_file()
+                )
 
 
 if __name__ == "__main__":

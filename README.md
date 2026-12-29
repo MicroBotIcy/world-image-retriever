@@ -1,13 +1,13 @@
-# image mask MCP
+# world-image-retriever
 
-Local stdio MCP server that processes images, map tiles and street panoramas. It detects small repeating marks with Tesseract OCR, covers each detected area with a black box, and draws `UNRENDERED` on top. Existing images are read-only; every processed copy is written to the separate `output/` directory.
+Local stdio MCP server (`world-image-retriever`) that retrieves and renders images, map tiles, collections, and street panoramas. It checks the local tile store first and downloads missing tiles from the primary provider on demand. Existing source files are read-only; every rendered copy is written to the separate `output/` directory.
 
 ## Tools
 
-- `render_image` — process a local path or base64 image.
-- `render_tile` — process one tile (`source: "stored"` reads SQLite; `source: "fetch"` downloads it).
-- `render_collection` — process a tile collection by catalog id into `output/collections/<id>/`.
-- `render_panorama` — fetch and stitch a street panorama by `pano_id` into `output/views/`.
+- `render_image` — process a local path or base64 image into `output/images/`.
+- `render_tile` — retrieve and render one map tile (`z`, `x`, `y`). Optional `provider` (`"primary"` or `"secondary"`, default `"primary"`) and `source` (`"auto"`, `"stored"`, or `"fetch"`, default `"auto"` — reads the local tile store if present, otherwise downloads from the primary provider).
+- `render_collection` — render a stored tile collection by catalog id into `output/collections/<id>/`.
+- `render_panorama` — download, stitch, and render a street panorama by `pano_id` into `output/views/`.
 
 ## Remote deploy (Linux + Podman)
 
@@ -20,11 +20,11 @@ It copies the server, builds the container, and prints the SSH stdio command. Fr
 ```json
 {
   "command": "ssh",
-  "args": ["-T", "user@server", "podman run --rm -i --userns=keep-id -v /srv/image-mask/data:/app/data:ro,Z -v /srv/image-mask/output:/app/output:rw,Z localhost/image-mask-mcp"]
+  "args": ["-T", "user@server", "podman run --rm -i --userns=keep-id -v /srv/image-mask/data:/app/data:ro,Z -v /srv/image-mask/output:/app/output:rw,Z localhost/world-image-retriever"]
 }
 ```
 
-Set `IMAGE_MASK_STORE` (default `/app/data/tile_store.sqlite`) and `IMAGE_MASK_CATALOG` (default `/app/data/.map_catalog.sqlite`) if your data lives elsewhere. Put processed copies in a writable host directory; the container never writes to the source data.
+Set `IMAGE_MASK_STORE` (default `/app/data/tile_store.sqlite`) and `IMAGE_MASK_CATALOG` (default `/app/data/.map_catalog.sqlite`) if your data lives elsewhere. Put rendered copies in a writable host directory; the container never writes to the source data.
 
 ## Local test
 
