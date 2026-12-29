@@ -1,6 +1,6 @@
 # Pull latest and redeploy
 
-Repo: https://github.com/MicroBotIcy/image-mask-mcp
+Repo: https://github.com/MicroBotIcy/world-image-retriever
 
 The server changed after its first deployment. Pull the latest `main`, rebuild the
 container on the target host, and reconnect the MCP client so its tool list refreshes.
@@ -8,8 +8,8 @@ container on the target host, and reconnect the MCP client so its tool list refr
 ## 1. Grab the latest
 
 ```sh
-git clone https://github.com/MicroBotIcy/image-mask-mcp.git
-cd image-mask-mcp
+git clone https://github.com/MicroBotIcy/world-image-retriever.git
+cd world-image-retriever
 git checkout main
 git pull --ff-only origin main
 ```
