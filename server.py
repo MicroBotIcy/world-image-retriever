@@ -44,13 +44,14 @@ INLINE_PROP = {"type": "boolean", "default": True}
 TOOLS = [
     {
         "name": "render_image",
-        "description": "Process a local or base64 image, save a separate rendered copy under output/, and return metadata plus an image.",
+        "description": "Process a local, base64 or URL image, save a separate rendered copy under output/, and return metadata plus an image.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "image_base64": {"type": "string"},
                 "mime_type": {"type": "string"},
+                "image_url": {"type": "string"},
                 "output_path": {"type": "string"},
                 "label": LABEL_PROP,
                 "inline": INLINE_PROP,
@@ -202,13 +203,28 @@ def process_bytes(data, label, suffix=".jpg"):
 def save_image(args):
     label = args.get("label", LABEL)
     inline = args.get("inline", True)
-    if args.get("image_base64"):
-        data = base64.b64decode(args["image_base64"], validate=True)
+    sources = [name for name in ("path", "image_base64", "image_url") if args.get(name)]
+    if len(sources) > 1:
+        raise ValueError("Provide only one of path, image_base64 or image_url")
+    if args.get("image_base64") or args.get("image_url"):
+        if args.get("image_base64"):
+            data = base64.b64decode(args["image_base64"], validate=True)
+        else:
+            url = str(args["image_url"])
+            if not url.lower().startswith(("https://", "http://")):
+                raise ValueError("image_url must be an http(s) URL")
+            req = Request(url, headers={"User-Agent": UA, "Accept": "image/jpeg,image/png,image/*"})
+            with urlopen(req, timeout=30) as response:
+                data = response.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError("Downloaded image is too large")
         out, meta = process_bytes(data, label)
         dest = Path(args["output_path"]).resolve() if args.get("output_path") else OUTPUT / "images" / (hashlib.sha256(data).hexdigest()[:12] + "-masked.jpg")
         atomic(dest, out)
         meta["output"] = str(dest)
     else:
+        if not args.get("path"):
+            raise ValueError("Provide path, image_base64 or image_url")
         source = Path(args["path"]).expanduser().resolve()
         dest = Path(args["output_path"]).resolve() if args.get("output_path") else OUTPUT / "images" / (source.stem + "-masked" + source.suffix.lower())
         if source == dest:

@@ -4,7 +4,7 @@ Local stdio MCP server (`world-image-retriever`) that retrieves and renders imag
 
 ## Tools
 
-- `render_image` — process a local path or base64 image into `output/images/`.
+- `render_image` — process a local path, base64 image, or image URL into `output/images/`.
 - `render_tile` — retrieve and render one map tile (`z`, `x`, `y`). Optional `provider` (`"primary"` or `"secondary"`, default `"primary"`) and `source` (`"auto"`, `"stored"`, or `"fetch"`, default `"auto"` — reads the local tile store if present, otherwise downloads from the primary provider).
 - `render_collection` — render a stored tile collection by catalog id into `output/collections/<id>/`.
 - `render_panorama` — download, stitch, and render a street panorama by `pano_id` into `output/views/`.
