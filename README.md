@@ -12,6 +12,8 @@ Local stdio MCP server (`world-image-retriever`) that retrieves and renders imag
 
 ## Remote deploy (Linux + Podman)
 
+See [HANDOFF.md](HANDOFF.md) for the pull-latest, rebuild, and reconnect checklist.
+
 ```sh
 ./deploy/remote.sh homebeast
 ```
