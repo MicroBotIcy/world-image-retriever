@@ -8,6 +8,7 @@ Local stdio MCP server (`world-image-retriever`) that retrieves and renders imag
 - `render_tile` — retrieve and render one map tile (`z`, `x`, `y`). Optional `provider` (`"primary"` or `"secondary"`, default `"primary"`) and `source` (`"auto"`, `"stored"`, or `"fetch"`, default `"auto"` — reads the local tile store if present, otherwise downloads from the primary provider).
 - `render_collection` — render a stored tile collection by catalog id into `output/collections/<id>/`.
 - `render_panorama` — download, stitch, and render a street panorama by `pano_id` into `output/views/`.
+- `location_photos` — find a place or business by `query` (name) or `lat` + `lon`, fetch its public photos if any exist (up to `limit`, default 4), mask each, and save them under `output/locations/<place>/`. Returns `found: false`/`photos_found: 0` when the listing has no photos. Most listings are businesses; no API key is needed.
 
 ## Remote deploy (Linux + Podman)
 

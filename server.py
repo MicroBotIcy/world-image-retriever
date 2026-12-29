@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -102,6 +103,29 @@ TOOLS = [
                 "inline": INLINE_PROP,
             },
             "required": ["pano_id"],
+        },
+    },
+    {
+        "name": "location_photos",
+        "description": (
+            "Find a place or business by name or coordinates, fetch its public photos if any exist, "
+            "mask each photo, and save separate rendered copies under output/locations/. "
+            "Most listings are businesses; places with no photos return an empty list. "
+            "Provide query, or both lat and lon. No API key required."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Place or business name to search for"},
+                "lat": {"type": "number", "description": "Latitude for a coordinate lookup"},
+                "lon": {"type": "number", "description": "Longitude for a coordinate lookup"},
+                "limit": {
+                    "type": "integer", "minimum": 1, "maximum": 10, "default": 4,
+                    "description": "Maximum photos to fetch and render",
+                },
+                "label": LABEL_PROP,
+                "inline": INLINE_PROP,
+            },
         },
     },
 ]
@@ -379,6 +403,152 @@ def panorama(args):
     return result(meta, images=images)
 
 
+def _maps_request(url, payload, timeout=30):
+    headers = {
+        "User-Agent": UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.google.com/maps/",
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8"
+    request = Request(url, data=payload, headers=headers)
+    with urlopen(request, timeout=timeout) as response:
+        raw = response.read(2_000_000 + 1).decode("utf-8", "replace")
+    if len(raw) > 2_000_000:
+        raise ValueError("Lookup response too large")
+    if raw.startswith(")]}'"):
+        raw = raw.split("\n", 1)[1] if "\n" in raw else raw[4:]
+    return json.loads(raw)
+
+
+def _find_place(query, lat, lon, limit=5, has_coordinates=True):
+    """Resolve a place name or coordinate to a business record (no key, no account)."""
+    encoded_query = urllib.parse.quote(str(query).replace("*", "*2A").replace("!", "*21"), safe="")
+    viewport = 6634.902757720493 if has_coordinates else 20_000_000.0
+    pb = (
+        "!1s%s!4m8!1m3!1d%s!2d%s!3d%s!3m2!1i1024!2i768!4f13.1!7i%d!10b1"
+        % (encoded_query, viewport, lon, lat, max(1, min(int(limit), 20)))
+    )
+    url = (
+        "https://www.google.com/search?tbm=map&authuser=0&hl=en&gl=us&q="
+        + urllib.parse.quote_plus(str(query))
+        + "&pb=" + pb
+    )
+    data = _maps_request(url, None)
+    for entry in (data[0][1] if data and len(data[0]) > 1 else []):
+        if not isinstance(entry, list) or len(entry) <= 14 or not isinstance(entry[14], list):
+            continue
+        place = entry[14]
+        hex_id = place[10] if len(place) > 10 else None
+        place_id = place[78] if len(place) > 78 else None
+        name = place[11] if len(place) > 11 else None
+        if isinstance(hex_id, str) and isinstance(place_id, str) and isinstance(name, str):
+            return {"name": name, "place_id": place_id, "hex_id": hex_id,
+                    "address": place[18] if len(place) > 18 else None}
+    return None
+
+
+def _place_record(place, lat, lon):
+    """Fetch the public business record that carries the photo gallery."""
+    name = place["name"]
+    hex_id = place["hex_id"]
+    place_id = place["place_id"]
+    encoded_name = urllib.parse.quote(name.replace("*", "*2A").replace("!", "*21"), safe="")
+    pb = (
+        "!1m22!1s%s!3m12!1m3!1d898976.2597!2d%s!3d%s!2m3!1f0.0!2f0.0!3f0.0"
+        "!3m2!1i1024!2i768!4f13.1!4m2!3d%s!4d%s!15m4!1m3!1s%s!4s!5s%s!6s%s"
+        "!12m4!2m3!1i360!2i120!4i8!13m57!2m2!1i203!2i100!3m2!2i4!5b1"
+        "!6m6!1m2!1i86!2i86!1m2!1i408!2i240!7m33!1m3!1e1!2b0!3e3!1m3!1e2!2b1!3e2"
+        "!1m3!1e2!2b0!3e3!1m3!1e8!2b0!3e3!1m3!1e10!2b0!3e3!1m3!1e10!2b1!3e2"
+        "!1m3!1e10!2b0!3e4!1m3!1e9!2b1!3e2!2b1!9b0!15m8!1m7!1m2!1m1!1e2!2m2!1i195!2i195!3i20"
+        "!14m2!1s!7e81!15m111!1m29!4e2!13m9!2b1!3b1!4b1!6i1!8b1!9b1!14b1!20b1!25b1"
+        "!18m17!3b1!4b1!5b1!6b1!9b1!13b1!14b1!17b1!20b1!21b1!22b1!30b1!32b1!33m1!1b1!34b1!36e2"
+        "!10m1!8e3!11m1!3e1!17b1!20m2!1e3!1e6!24b1!25b1!26b1!27b1!29b1!30m1!2b1!36b1!37b1"
+        "!39m3!2m2!2i1!3i1!43b1!52b1!54m1!1b1!55b1!56m1!1b1!61m2!1m1!1e1!65m5!3m4!1m3!1m2!1i224!2i298"
+        "!72m22!1m8!2b1!5b1!7b1!12m4!1b1!2b1!4m1!1e1!4b1!8m10!1m6!4m1!1e1!4m1!1e3!4m1!1e4"
+        "!3sother_user_google_review_posts__and__hotel_and_vr_partner_review_posts!6m1!1e1!9b1!89b1"
+        "!90m2!1m1!1e2!98m3!1b1!2b1!3b1!103b1!113b1!114m3!1b1!2m1!1b1!117b1!122m1!1b1!126b1!127b1!128m1!1b0"
+        "!21m0!22m2!1e81!8e4!29m0!30m6!3b1!6m1!2b1!7m1!2b1!9b1!34m5!7b1!10b1!14b1!15m1!1b0!37i785"
+        "!39s%s!40b1!41b1"
+        % (hex_id, lon, lat, lat, lon, hex_id, place_id, encoded_name, encoded_name)
+    )
+    url = (
+        "https://www.google.com/maps/preview/place?authuser=0&hl=en&gl=us&pb="
+        + pb + "&q=" + urllib.parse.quote(name, safe="")
+    )
+    return _maps_request(url, None)
+
+
+def _gallery_photos(record, limit):
+    """Extract distinct public business-gallery photo URLs from the record."""
+    urls = []
+
+    def walk(value):
+        if len(urls) >= limit:
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str) and "googleusercontent.com/" in value:
+            url = value.split(" ", 1)[0]
+            if "/a/" in url or "/a-/" in url or "/photo.jpg" in url or "ogw/default-user" in url:
+                return
+            base = url.split("=", 1)[0]
+            if base and base not in urls:
+                urls.append(base)
+
+    walk(record)
+    return urls[:limit]
+
+
+def location_photos(args):
+    query = (args.get("query") or "").strip()
+    lat, lon = args.get("lat"), args.get("lon")
+    if not query and (lat is None or lon is None):
+        raise ValueError("Provide query or both lat and lon")
+    has_coordinates = lat is not None and lon is not None
+    lat = float(lat) if lat is not None else 0.0
+    lon = float(lon) if lon is not None else 0.0
+    limit = max(1, min(int(args.get("limit", 4)), 10))
+    label = args.get("label", LABEL)
+    inline = args.get("inline", True)
+    place = _find_place(query, lat, lon, limit=min(limit, 5), has_coordinates=has_coordinates)
+    if not place:
+        return result({"found": False, "photos_found": 0, "photos": []})
+    record = _place_record(place, lat, lon)
+    urls = _gallery_photos(record, limit)
+    slug = re.sub(r"[^A-Za-z0-9_-]", "-", place["name"]).strip("-").lower()[:48] or "place"
+    destination = OUTPUT / "locations" / slug
+    destination.mkdir(parents=True, exist_ok=True)
+    photos = []
+    for index, url in enumerate(urls):
+        req = Request(url + "=w1600-h1200-k-no", headers={
+            "User-Agent": UA, "Referer": "https://www.google.com/maps/",
+        })
+        try:
+            with urlopen(req, timeout=30) as response:
+                data = response.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES or not (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG")):
+                continue
+            out, meta = process_bytes(data, label)
+            path = destination / ("%02d-masked.jpg" % index)
+            atomic(path, out)
+            photos.append({"path": str(path), "url": url, "boxes": len(meta.get("boxes") or []),
+                           "marks_found": meta.get("marks_found", False)})
+        except Exception:
+            continue
+    metadata = {"place": place, "photos_found": len(urls), "photos": photos,
+                "destination": str(destination)}
+    (destination / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    if inline and photos:
+        metadata["_images"] = [(Path(p["path"]).read_bytes(), "image/jpeg") for p in photos]
+    images = metadata.pop("_images", None)
+    return result(metadata, images=images)
+
+
 def call(name, args):
     args = args or {}
     if name == "render_image":
@@ -389,6 +559,8 @@ def call(name, args):
         return save_collection(args)
     if name == "render_panorama":
         return panorama(args)
+    if name == "location_photos":
+        return location_photos(args)
     return result({"error": "Unknown tool"}, error=True)
 
 

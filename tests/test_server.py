@@ -37,6 +37,75 @@ def _make_store(path: Path, data: bytes) -> None:
 
 
 class ServerTests(unittest.TestCase):
+    def test_gallery_photo_parser(self):
+        record = {"a": ["https://lh3.googleusercontent.com/a/avatar=w40", "cafe"], "b": [
+            "https://lh3.googleusercontent.com/p/PHOTO_ONE=w200-h100-k-no",
+            {"nested": ["https://lh3.googleusercontent.com/p/PHOTO_TWO=w800-h600-k-no"]},
+            "https://lh3.googleusercontent.com/p/PHOTO_ONE=w800-h600-k-no",
+        ]}
+        urls = server._gallery_photos(record, 5)
+        self.assertEqual(urls, [
+            "https://lh3.googleusercontent.com/p/PHOTO_ONE",
+            "https://lh3.googleusercontent.com/p/PHOTO_TWO",
+        ])
+        self.assertEqual(len(server._gallery_photos(record, 1)), 1)
+
+    def test_location_photos_no_photos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            place = {"name": "Quiet Cafe", "place_id": "ChIJ0000000000000000000000",
+                     "hex_id": "0x1:0x2", "address": "Nowhere"}
+            with (
+                mock.patch.object(server, "OUTPUT", Path(tmp)),
+                mock.patch.object(server, "_find_place", return_value=place),
+                mock.patch.object(server, "_place_record", return_value={}),
+            ):
+                res = server.location_photos({"query": "Quiet Cafe", "inline": False})
+                self.assertFalse(res["isError"], res)
+                payload = json.loads(res["content"][0]["text"])
+                self.assertEqual(payload["photos_found"], 0)
+                self.assertEqual(payload["photos"], [])
+                self.assertTrue(Path(payload["destination"]).is_dir())
+
+    def test_location_photos_masks_downloaded_photos(self):
+        import http.server
+        import threading
+
+        data = FIXTURE.read_bytes()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                place = {"name": "Photo Cafe", "place_id": "ChIJ0000000000000000000000",
+                         "hex_id": "0x1:0x2", "address": "Somewhere"}
+                url = "http://127.0.0.1:%d/photo.jpg" % httpd.server_address[1]
+                with (
+                    mock.patch.object(server, "OUTPUT", Path(tmp)),
+                    mock.patch.object(server, "_find_place", return_value=place),
+                    mock.patch.object(server, "_place_record", return_value={}),
+                    mock.patch.object(server, "_gallery_photos", return_value=[url]),
+                ):
+                    res = server.location_photos({"query": "Photo Cafe", "inline": False})
+                    self.assertFalse(res["isError"], res)
+                    payload = json.loads(res["content"][0]["text"])
+                    self.assertEqual(payload["photos_found"], 1)
+                    self.assertEqual(len(payload["photos"]), 1)
+                    self.assertTrue(Path(payload["photos"][0]["path"]).is_file())
+        finally:
+            httpd.shutdown()
+
     def test_tools_image_and_stored_tile_resolution(self):
         fixture_bytes = FIXTURE.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,7 +136,7 @@ class ServerTests(unittest.TestCase):
                 tools = {t["name"]: t for t in listed["result"]["tools"]}
                 self.assertEqual(
                     set(tools.keys()),
-                    {"render_image", "render_tile", "render_collection", "render_panorama"},
+                    {"render_image", "render_tile", "render_collection", "render_panorama", "location_photos"},
                 )
                 tile_props = tools["render_tile"]["inputSchema"]["properties"]
                 self.assertEqual(tile_props["provider"]["enum"], ["primary", "secondary"])
