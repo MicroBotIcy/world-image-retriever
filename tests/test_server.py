@@ -183,6 +183,41 @@ class ServerTests(unittest.TestCase):
                     proc.stderr.close()
                 proc.wait(timeout=10)
 
+
+    def test_render_image_url(self):
+        import http.server
+        import threading
+
+        data = FIXTURE.read_bytes()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                url = "http://127.0.0.1:%d/photo.jpg" % httpd.server_address[1]
+                with (
+                    mock.patch.object(server, "OUTPUT", Path(tmp)),
+                    mock.patch.object(server, "process_bytes", return_value=(data, {"boxes": []})),
+                ):
+                    res = server.save_image({"image_url": url, "inline": False})
+                    self.assertFalse(res["isError"], res)
+                    payload = json.loads(res["content"][0]["text"])
+                    self.assertTrue(Path(payload["output"]).is_file())
+        finally:
+            httpd.shutdown()
+
     def test_auto_source_falls_back_to_fetch_when_missing(self):
         fixture_bytes = FIXTURE.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
